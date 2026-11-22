@@ -19,10 +19,9 @@ func resolveHost(host string) string {
 	if host != "" {
 		return host
 	}
-	if h := os.Getenv("CRESTRON_HOST"); h != "" {
-		return h
-	}
-	return "192.168.3.2"
+	crestron.LoadEnvFile()
+	// "" means discover the processor on the LAN.
+	return os.Getenv("CRESTRON_HOST")
 }
 
 func resolveToken(token string) string {

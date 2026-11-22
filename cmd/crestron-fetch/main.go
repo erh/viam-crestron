@@ -5,6 +5,7 @@
 package main
 
 import (
+	"context"
 	"flag"
 	"fmt"
 	"io"
@@ -22,7 +23,7 @@ import (
 func main() {
 	crestron.LoadEnvFile()
 
-	host := flag.String("host", envOr("CRESTRON_HOST", "192.168.3.2"), "processor address")
+	host := flag.String("host", os.Getenv("CRESTRON_HOST"), "processor address (default: autodiscover)")
 	user := flag.String("user", os.Getenv("CRESTRON_USER"), "username")
 	pass := flag.String("pass", os.Getenv("CRESTRON_PASS"), "password")
 	out := flag.String("out", ".", "directory to write files into")
@@ -33,6 +34,11 @@ func main() {
 
 	if *user == "" || *pass == "" {
 		fatal(fmt.Errorf("set CRESTRON_USER and CRESTRON_PASS"))
+	}
+	if h, err := crestron.ResolveHost(context.Background(), *host, ""); err != nil {
+		fatal(err)
+	} else {
+		*host = h
 	}
 
 	client, err := dial(*host, *user, *pass)

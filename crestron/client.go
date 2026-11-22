@@ -31,11 +31,11 @@ const (
 
 // Client talks to one Crestron Home processor.
 type Client struct {
-	host  string
 	token string
 	http  *http.Client
 
 	mu      sync.Mutex
+	host    string // guarded by mu; may be set later via SetHost (discovery)
 	authKey string
 
 	// sem caps how many requests are in flight at once. The processor's web
@@ -59,9 +59,8 @@ func WithHTTPClient(h *http.Client) Option {
 // New returns a client for the processor at host (an IP or hostname, with an
 // optional https:// prefix) using the given long lived API token.
 func New(host, token string, opts ...Option) *Client {
-	host = strings.TrimSuffix(strings.TrimPrefix(strings.TrimPrefix(host, "https://"), "http://"), "/")
 	c := &Client{
-		host:  host,
+		host:  normalizeHost(host),
 		token: token,
 		http: &http.Client{
 			Timeout: 15 * time.Second,
@@ -126,7 +125,33 @@ func (c *Client) Login(ctx context.Context) error {
 }
 
 func (c *Client) url(path string) string {
-	return "https://" + c.host + "/cws/api" + path
+	return "https://" + c.Host() + "/cws/api" + path
+}
+
+// Host returns the processor address, or "" if not yet known.
+func (c *Client) Host() string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.host
+}
+
+// SetHost points the client at a new processor address (e.g. after discovery)
+// and drops the session key, which belonged to the old one.
+func (c *Client) SetHost(host string) {
+	host = normalizeHost(host)
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if host != c.host {
+		c.host = host
+		c.authKey = ""
+	}
+}
+
+// ErrNoHost is returned when the processor address is not known yet.
+var ErrNoHost = fmt.Errorf("crestron processor address not known yet")
+
+func normalizeHost(host string) string {
+	return strings.TrimSuffix(strings.TrimPrefix(strings.TrimPrefix(host, "https://"), "http://"), "/")
 }
 
 func (c *Client) key() string {
@@ -139,6 +164,9 @@ func (c *Client) key() string {
 // error envelope into an *apiError. It holds a concurrency slot for the whole
 // round trip so the processor never sees more than maxConcurrent connections.
 func (c *Client) send(req *http.Request, out any) error {
+	if req.URL.Host == "" {
+		return ErrNoHost
+	}
 	if c.sem != nil {
 		select {
 		case c.sem <- struct{}{}:

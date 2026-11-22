@@ -17,6 +17,7 @@ import (
 	"strconv"
 	"strings"
 	"text/tabwriter"
+	"time"
 
 	"github.com/erh/viam-crestron/crestron"
 )
@@ -26,7 +27,7 @@ func main() {
 	// before the flags read them. Real environment variables still win.
 	crestron.LoadEnvFile()
 
-	host := flag.String("host", envOr("CRESTRON_HOST", "192.168.3.2"), "processor address")
+	host := flag.String("host", os.Getenv("CRESTRON_HOST"), "processor address (default: autodiscover)")
 	token := flag.String("token", os.Getenv("CRESTRON_TOKEN"), "web API token")
 	fade := flag.Int("fade", 0, "fade time in tenths of a second")
 	flag.Usage = usage
@@ -38,14 +39,30 @@ func main() {
 		os.Exit(2)
 	}
 
+	ctx := context.Background()
+
+	// scan lists every Crestron device on the LAN and needs no token.
+	if args[0] == "scan" {
+		if err := scan(ctx); err != nil {
+			fatal(err)
+		}
+		return
+	}
+
 	// discover works from local config files and needs no token; every other
 	// command talks to the live REST API.
 	if args[0] != "discover" && *token == "" {
 		fatal(fmt.Errorf("no token: set CRESTRON_TOKEN or pass -token"))
 	}
 
-	ctx := context.Background()
-	c := crestron.New(*host, *token)
+	h := *host
+	if args[0] != "discover" {
+		var err error
+		if h, err = crestron.ResolveHost(ctx, h, *token); err != nil {
+			fatal(err)
+		}
+	}
+	c := crestron.New(h, *token)
 
 	if err := run(ctx, c, args, *fade); err != nil {
 		fatal(err)
@@ -188,10 +205,24 @@ func dumpRaw(ctx context.Context, c *crestron.Client, path string) error {
 	return nil
 }
 
+func scan(ctx context.Context) error {
+	devs, err := crestron.Discover(ctx, 3*time.Second)
+	if err != nil {
+		return err
+	}
+	w := tabwriter.NewWriter(os.Stdout, 0, 4, 2, ' ', 0)
+	fmt.Fprintln(w, "IP\tHOSTNAME\tDESCRIPTION")
+	for _, d := range devs {
+		fmt.Fprintf(w, "%s\t%s\t%s\n", d.IP, d.Hostname, d.Description)
+	}
+	return w.Flush()
+}
+
 func usage() {
 	fmt.Fprint(os.Stderr, `crestron-cli [flags] <command>
 
 commands:
+  scan              list every Crestron device on the LAN (UDP autodiscovery)
   lights            list every light load with its room and level
   rooms             list rooms (live, needs token)
   discover <lighting.cfg> <system.cfg>

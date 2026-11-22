@@ -60,8 +60,8 @@ func getRegisteredController(name string) (Controller, error) {
 const pollInterval = 4 * time.Second
 
 // ControllerConfig configures the shared connection. Token is the Web API token
-// used for all REST control; Host defaults to CRESTRON_HOST then 192.168.3.2,
-// and Token falls back to CRESTRON_TOKEN (env or ~/.crestron.env). User and
+// used for all REST control; Host defaults to CRESTRON_HOST, and if neither is
+// set the processor is found by UDP autodiscovery. Token falls back to CRESTRON_TOKEN (env or ~/.crestron.env). User and
 // Password are stored for SSH/console features and are not used for REST.
 type ControllerConfig struct {
 	Host     string `json:"host"`
@@ -89,7 +89,24 @@ type controller struct {
 
 	cancel  context.CancelFunc
 	refresh chan struct{}
+
+	// discover is true when no host was configured, so the processor address
+	// comes from autodiscovery (and is re-discovered if it stops answering).
+	discover bool
+	token    string
+	failures int // consecutive refresh failures, for re-discovery
 }
+
+const (
+	// discoveryWait is how long to collect autodiscovery replies.
+	discoveryWait = 3 * time.Second
+	// rediscoverAfter is how many consecutive failed refreshes (~4s apart) of a
+	// discovered address trigger a fresh discovery, e.g. after a DHCP change.
+	rediscoverAfter = 8
+	// discoveryRetry is the pause between discovery attempts while no
+	// processor has been found.
+	discoveryRetry = 30 * time.Second
+)
 
 func newController(ctx context.Context, _ resource.Dependencies, conf resource.Config, logger logging.Logger) (resource.Resource, error) {
 	c := &controller{Named: conf.ResourceName().AsNamed(), logger: logger}
@@ -110,18 +127,24 @@ func (c *controller) Reconfigure(ctx context.Context, _ resource.Dependencies, c
 		c.cancel()
 	}
 
-	c.client = crestron.New(resolveHost(cfg.Host), resolveToken(cfg.Token))
+	host := resolveHost(cfg.Host)
+	c.token = resolveToken(cfg.Token)
+	c.discover = host == ""
+	c.failures = 0
+	c.client = crestron.New(host, c.token)
 	c.mu.Lock()
 	c.snapshot = nil
 	c.mu.Unlock()
 
 	// Validate eagerly, but don't fail construction if the processor is briefly
-	// unreachable (e.g. rebooting) — the poller retries and the client logs in
-	// lazily, so the module stays up and recovers on its own.
-	if err := c.client.Login(ctx); err != nil {
-		c.logger.Warnw("crestron login failed at startup; will retry", "host", resolveHost(cfg.Host), "error", err)
+	// unreachable (e.g. rebooting) or can't be discovered yet — the poller
+	// retries, so the module stays up and recovers on its own.
+	if c.discover {
+		c.runDiscovery(ctx)
+	} else if err := c.client.Login(ctx); err != nil {
+		c.logger.Warnw("crestron login failed at startup; will retry", "host", host, "error", err)
 	} else {
-		c.logger.Infow("crestron controller connected", "host", resolveHost(cfg.Host))
+		c.logger.Infow("crestron controller connected", "host", host)
 	}
 
 	pollCtx, cancel := context.WithCancel(context.Background())
@@ -149,12 +172,43 @@ func (c *controller) poll(ctx context.Context) {
 	}
 }
 
+// runDiscovery finds the processor by UDP autodiscovery and points the client
+// at it. It reports whether a processor was found.
+func (c *controller) runDiscovery(ctx context.Context) bool {
+	dev, all, err := crestron.FindProcessor(ctx, c.token, discoveryWait)
+	if err != nil {
+		c.logger.Warnw("crestron processor discovery failed; will retry", "error", err, "seen", all)
+		return false
+	}
+	c.client.SetHost(dev.IP)
+	c.logger.Infow("crestron controller connected via discovery",
+		"host", dev.IP, "hostname", dev.Hostname, "description", dev.Description)
+	return true
+}
+
 func (c *controller) refreshOnce(ctx context.Context) {
+	if c.client.Host() == "" {
+		if !c.runDiscovery(ctx) {
+			// Don't hammer the LAN with broadcasts every poll tick.
+			select {
+			case <-ctx.Done():
+			case <-time.After(discoveryRetry):
+			}
+			return
+		}
+	}
 	lights, err := c.client.Lights(ctx)
 	if err != nil {
 		c.logger.Debugw("light snapshot refresh failed", "error", err)
+		c.failures++
+		if c.discover && c.failures >= rediscoverAfter {
+			c.logger.Warnw("crestron processor not answering; re-running discovery", "host", c.client.Host(), "error", err)
+			c.failures = 0
+			c.runDiscovery(ctx)
+		}
 		return
 	}
+	c.failures = 0
 	m := make(map[int]crestron.Light, len(lights))
 	for _, l := range lights {
 		m[l.ID] = l
@@ -202,15 +256,52 @@ func (c *controller) Close(context.Context) error {
 	return nil
 }
 
-// DoCommand supports {"ping": true} to re-check the connection.
+// DoCommand supports {"ping": true} to re-check the connection and
+// {"discover": true} to list every Crestron device that answers autodiscovery.
 func (c *controller) DoCommand(ctx context.Context, cmd map[string]interface{}) (map[string]interface{}, error) {
 	if _, ok := cmd["ping"]; ok {
 		if err := c.client.Login(ctx); err != nil {
 			return nil, err
 		}
-		return map[string]interface{}{"ok": true}, nil
+		return map[string]interface{}{"ok": true, "host": c.client.Host()}, nil
 	}
-	return nil, fmt.Errorf("unknown command; supported: ping")
+	if _, ok := cmd["discover"]; ok {
+		var targets []string
+		if ts, ok := cmd["targets"].([]interface{}); ok {
+			for _, t := range ts {
+				if s, ok := t.(string); ok {
+					targets = append(targets, s)
+				}
+			}
+		}
+		devs, err := crestron.Discover(ctx, discoveryWait, targets...)
+		if err != nil {
+			return nil, err
+		}
+		list := make([]interface{}, 0, len(devs))
+		for _, d := range devs {
+			list = append(list, map[string]interface{}{"ip": d.IP, "hostname": d.Hostname, "description": d.Description})
+		}
+		return map[string]interface{}{"host": c.client.Host(), "devices": list}, nil
+	}
+	if ts, ok := cmd["probe_login"].([]interface{}); ok {
+		var targets []string
+		for _, t := range ts {
+			if s, ok := t.(string); ok {
+				targets = append(targets, s)
+			}
+		}
+		res, err := crestron.ProbeLogin(ctx, c.token, targets...)
+		if err != nil {
+			return nil, err
+		}
+		list := make([]interface{}, 0, len(res))
+		for _, r := range res {
+			list = append(list, map[string]interface{}{"ip": r.IP, "ok": r.OK, "error": r.Error})
+		}
+		return map[string]interface{}{"https_hosts": list}, nil
+	}
+	return nil, fmt.Errorf("unknown command; supported: ping, discover, probe_login")
 }
 
 // defaultController is the conventional controller name.

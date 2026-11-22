@@ -6,6 +6,7 @@
 package main
 
 import (
+	"context"
 	"flag"
 	"fmt"
 	"io"
@@ -21,7 +22,7 @@ import (
 func main() {
 	crestron.LoadEnvFile()
 
-	host := flag.String("host", envOr("CRESTRON_HOST", "192.168.3.2"), "processor address")
+	host := flag.String("host", os.Getenv("CRESTRON_HOST"), "processor address (default: autodiscover)")
 	user := flag.String("user", os.Getenv("CRESTRON_USER"), "console username")
 	pass := flag.String("pass", os.Getenv("CRESTRON_PASS"), "console password")
 	settle := flag.Duration("settle", 2*time.Second, "how long to wait for output after each command")
@@ -29,6 +30,11 @@ func main() {
 
 	if *user == "" || *pass == "" {
 		fatal(fmt.Errorf("set CRESTRON_USER and CRESTRON_PASS"))
+	}
+	if h, err := crestron.ResolveHost(context.Background(), *host, ""); err != nil {
+		fatal(err)
+	} else {
+		*host = h
 	}
 	if flag.NArg() == 0 {
 		fatal(fmt.Errorf("give at least one console command"))

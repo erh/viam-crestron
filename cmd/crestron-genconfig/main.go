@@ -35,7 +35,7 @@ const crestronFolder = "Crestron"
 
 func main() {
 	crestron.LoadEnvFile()
-	host := flag.String("host", os.Getenv("CRESTRON_HOST"), "processor address (default env, then 192.168.3.2)")
+	host := flag.String("host", os.Getenv("CRESTRON_HOST"), "processor address (default env, then autodiscover)")
 	token := flag.String("token", os.Getenv("CRESTRON_TOKEN"), "web API token (default env)")
 	controllerName := flag.String("controller", "crestron-main", "name of the controller component")
 	noScenes := flag.Bool("no-scenes", false, "omit scene buttons")
@@ -49,9 +49,10 @@ func main() {
 		fmt.Fprintln(os.Stderr, "error: no token; set CRESTRON_TOKEN (env or ~/.crestron.env) or pass -token")
 		os.Exit(1)
 	}
-	h := *host
-	if h == "" {
-		h = "192.168.3.2"
+	h, err := crestron.ResolveHost(context.Background(), *host, *token)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "error:", err)
+		os.Exit(1)
 	}
 	client := crestron.New(h, *token)
 

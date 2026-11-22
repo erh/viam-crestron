@@ -18,7 +18,11 @@ func liveController(t *testing.T) *controller {
 	if os.Getenv("CRESTRON_TOKEN") == "" {
 		t.Skip("no CRESTRON_TOKEN; skipping live test")
 	}
-	ctrl := &controller{logger: logging.NewTestLogger(t), client: crestron.New(resolveHost(""), resolveToken(""))}
+	host, err := crestron.ResolveHost(context.Background(), resolveHost(""), resolveToken(""))
+	if err != nil {
+		t.Skipf("no processor: %v", err)
+	}
+	ctrl := &controller{logger: logging.NewTestLogger(t), client: crestron.New(host, resolveToken(""))}
 	if err := ctrl.client.Login(context.Background()); err != nil {
 		t.Fatalf("login: %v", err)
 	}

@@ -3,8 +3,10 @@
 Go tooling and (in progress) a Viam module to control lights on a Crestron Home
 processor over its `/cws/api` REST interface.
 
-Target under development: **CP4-R at 192.168.3.2**, Crestron Home
-v2.8000.00056, REST API v2.000.0004.
+Target under development: a **CP4-R**, Crestron Home v2.8000.00056, REST API
+v2.000.0004. The processor is found on the LAN by Crestron UDP autodiscovery
+(port 41794) unless a host is given; `crestron-cli scan` lists every Crestron
+device that answers.
 
 ## Layout
 
@@ -85,20 +87,37 @@ attribute can be left out.
 
 ```json
 {
-  "host": "192.168.3.2",
   "token": "<crestron web api token>"
 }
 ```
 
 | Attribute | Type | Required | Description |
 |-----------|------|----------|-------------|
-| `host` | string | no | Processor address. Defaults to `CRESTRON_HOST`, then `192.168.3.2`. |
+| `host` | string | no | Processor address. Defaults to `CRESTRON_HOST`; if neither is set, the processor is found automatically (see below). |
 | `token` | string | yes* | Web API token; see [Getting a Web API token](https://github.com/erh/viam-crestron#getting-a-web-api-token). *May instead come from `CRESTRON_TOKEN` (env, `CRESTRON_ENV` file, or `~/.crestron.env`). |
 | `user` | string | no | SSH/console username (not used for REST control). |
 | `password` | string | no | SSH/console password (not used for REST control). |
 
 The controller polls all light levels every 4 seconds, so lights share a single
 request no matter how many there are.
+
+**Finding the processor.** With no `host`, the controller broadcasts a Crestron
+autodiscovery probe (UDP 41794) on every network interface, then tries the
+token against each device that answers; the one that accepts it is used. If
+none is found it retries every 30 seconds, and if a discovered processor stops
+answering (say, after a DHCP change) it discovers it again. The machine running
+the module must be on the same subnet as the processor, because broadcasts do
+not cross routers. Otherwise set `host`.
+
+DoCommands:
+
+- `{"ping": true}` re-checks the login and returns the current host.
+- `{"discover": true, "targets": ["10.1.30.0/24"]}` lists every Crestron device
+  that answers discovery. The optional `targets` (IPs or CIDRs up to /22) are
+  probed by unicast, which reaches other subnets that broadcasts can't.
+- `{"probe_login": ["10.1.30.112", "10.1.30.0/24"]}` tries the token's login
+  over HTTPS on each address and reports every host that answers on 443. Use it
+  when a firewall drops UDP discovery.
 
 ### Light switch config
 
